@@ -13,7 +13,7 @@ import { ref, onValue, set, get, update, remove, runTransaction } from 'firebase
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface Hole { h: number; par: number; yards: number; rank: number; rankW?: number; }
 interface Tee  { name: string; slope: number; rating: number; slopeW?: number; ratingW?: number; par: number; holes: Hole[]; }
-interface Course { id: string; name: string; location: string; tees: Tee[]; }
+interface Course { id: string; name: string; location: string; tees: Tee[]; source?: 'ai-estimate'; }
 interface Player { id: string; name: string; handicapIndex: number; gender?: 'M' | 'F'; stats: { matchesPlayed: number; matchesWon: number; pointsContributed: number; netUnderPar: number; skinsWon: number; }; }
 interface Match  {
   id: string; format: string; startHole: number; holes: number;
@@ -1657,6 +1657,13 @@ function GolfScoringApp() {
   const [urlInput, setUrlInput]       = useState('');
   const [urlResults, setUrlResults]   = useState<{title:string;snippet:string}[]>([]);
   const [urlStatus, setUrlStatus]     = useState<'idle'|'searching'|'loading'|'done'|'error'>('idle');
+  // AI course search (S1) — calls /api/course-search; results load into the
+  // manual form below with source 'ai-estimate' so the UI can label them.
+  const [aiQuery, setAiQuery]         = useState('');
+  const [aiResults, setAiResults]     = useState<Course[]>([]);
+  const [aiExpanded, setAiExpanded]   = useState<number | null>(null);
+  const [aiStatus, setAiStatus]       = useState<'idle'|'searching'|'done'|'error'>('idle');
+  const [aiError, setAiError]         = useState('');
   const unsubRef = useRef<(()=>void)|null>(null);
   const activeMatchIdRef = useRef<string|null>(null);
   useEffect(() => { activeMatchIdRef.current = activeMatchId; }, [activeMatchId]);
@@ -2740,6 +2747,96 @@ function GolfScoringApp() {
     } catch(e) { console.error('Wiki article:', e); setUrlStatus('error'); }
   };
 
+  /** AI course search — POSTs to /api/course-search and normalises the
+   *  returned scorecards into Course objects. The API returns LLM-generated
+   *  pars/yardages, so every result is flagged source 'ai-estimate' and the
+   *  UI labels it "AI estimate — verify before play". Handles the rate-limit
+   *  (429) and error responses without touching the scoring flow.
+   *
+   *  HANDICAP RULE: never invent handicap data. A missing slope, rating, par
+   *  or hole HDCP stays 0 ("not found") and the UI flags it for manual entry
+   *  — a defaulted slope (e.g. 113) or a sequential 1–18 HDCP would silently
+   *  break every net score, because course handicap is round(HI × slope/113)
+   *  and strokes fall on holes by HDCP rank. */
+  const normalizeAiCourse = (raw: any): Course | null => {
+    if (!raw || typeof raw.name !== 'string' || !raw.name.trim() || !Array.isArray(raw.tees) || !raw.tees.length) return null;
+    const tees: Tee[] = [];
+    for (const rt of raw.tees) {
+      if (!rt || !Array.isArray(rt.holes) || !rt.holes.length) continue;
+      const holes: Hole[] = rt.holes
+        .filter((h: any) => h && typeof h.h === 'number')
+        .sort((a: any, b: any) => a.h - b.h)
+        .map((h: any) => ({
+          h: h.h,
+          par: typeof h.par === 'number' && h.par > 0 ? h.par : 0,
+          yards: typeof h.yards === 'number' && h.yards > 0 ? h.yards : 0,
+          // rank is the hole handicap index (1 = hardest). 0 in the API
+          // response means unknown — keep it 0 so the UI flags it, never
+          // substitute a sequential 1–18.
+          rank: typeof h.rank === 'number' && h.rank >= 1 && h.rank <= 18 ? h.rank : 0,
+          rankW: typeof h.rank === 'number' && h.rank >= 1 && h.rank <= 18 ? h.rank : 0,
+        }));
+      if (!holes.length) continue;
+      const parTotal = holes.some(h => !h.par) ? 0 : holes.reduce((s, h) => s + h.par, 0);
+      tees.push({
+        name: String(rt.name ?? 'Blue'),
+        slope: typeof rt.slope === 'number' && rt.slope > 0 ? rt.slope : 0,
+        rating: typeof rt.rating === 'number' && rt.rating > 0 ? rt.rating : 0,
+        par: typeof rt.par === 'number' && rt.par > 0 ? rt.par : parTotal,
+        holes,
+      });
+    }
+    if (!tees.length) return null;
+    return { id: '', name: raw.name.trim(), location: typeof raw.location === 'string' ? raw.location : '', tees, source: 'ai-estimate' };
+  };
+
+  const searchAiCourse = async () => {
+    const q = aiQuery.trim();
+    if (!q) return;
+    setAiStatus('searching'); setAiResults([]); setAiError('');
+    try {
+      const r = await fetch('/api/course-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q }),
+      });
+      const data = await r.json().catch(() => ({} as any));
+      if (!r.ok) {
+        setAiError(typeof data?.error === 'string' && data.error
+          ? data.error
+          : r.status === 429
+            ? 'Too many searches — please try again shortly.'
+            : 'Search failed — please try again.');
+        setAiStatus('error');
+        return;
+      }
+      const courses = (Array.isArray(data?.courses) ? data.courses : [])
+        .map(normalizeAiCourse)
+        .filter((c: Course | null): c is Course => !!c);
+      if (!courses.length) {
+        setAiError('No course data found — try the full course name and city.');
+        setAiStatus('error');
+        return;
+      }
+      setAiResults(courses);
+      setAiStatus('done');
+    } catch {
+      setAiError('Search failed — check your connection and try again.');
+      setAiStatus('error');
+    }
+  };
+
+  /** Load an AI result into the manual form below for review before saving.
+   *  Nothing is committed here — every hole's par/yardage stays editable
+   *  inline in the form, so a wrong hole can be corrected before saving. */
+  const loadAiCourse = (course: Course) => {
+    setManualCourse({ ...course, id: '' });
+    setAiResults([]);
+    setAiExpanded(null);
+    setAiStatus('done');
+    showToast(`Loaded ${course.tees.length} tee${course.tees.length !== 1 ? 's' : ''} — AI estimate, verify before play`, 'info');
+  };
+
   const runScan = async () => {
     if (!scanImg) return;
     setScanStatus('scanning'); setScanPct(0);
@@ -3529,7 +3626,7 @@ function GolfScoringApp() {
         <div className="rounded-2xl p-4 card-dark">
           <div className="flex items-center justify-between mb-1">
             <h2 className="font-bebas font-bold text-white text-lg">Courses & Tees</h2>
-            <Btn color="teal" sm onClick={()=>setScreen('courseSearch')}>
+            <Btn color="teal" sm onClick={()=>{ setAiStatus('idle'); setAiResults([]); setAiExpanded(null); setAiError(''); setScreen('courseSearch'); }}>
               <span className="flex items-center gap-1"><Plus className="w-3 h-3"/>Add Course</span>
             </Btn>
           </div>
@@ -3539,13 +3636,17 @@ function GolfScoringApp() {
               style={{background:tData.activeCourseId===c.id?'rgba(201,162,39,0.08)':'rgba(255,255,255,0.03)'}}>
               <div className="flex items-center justify-between mb-2">
                 <div>
-                  <div className="font-bold text-white text-sm">{c.name}</div>
+                  <div className="font-bold text-white text-sm">{c.name}
+                    {c.source==='ai-estimate'&&<span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold text-amber-300 align-middle" style={{background:'rgba(245,158,11,0.15)'}}>AI estimate</span>}
+                    {c.source==='ai-estimate'&&c.tees?.some(t=>!t.slope)&&<span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold text-amber-300 align-middle" style={{background:'rgba(245,158,11,0.15)'}}>check slope</span>}
+                  </div>
                   {c.location&&<div className="text-xs text-white/30">{c.location}</div>}
                 </div>
                 <div className="flex items-center gap-1">
                   <button onClick={()=>{
                     setManualCourse(c);
                     setEditingCourseId(c.id);
+                    setAiStatus('idle'); setAiResults([]); setAiExpanded(null); setAiError('');
                     setScanImg(null); setScanStatus('idle'); setScanPct(0);
                     setScreen('courseSearch');
                   }} className="p-1.5 text-white/30 hover:text-teal-400" title="Edit course">
@@ -3610,6 +3711,113 @@ function GolfScoringApp() {
       <BG>
       <TopBar title={editingCourseId ? 'Edit Course' : 'Add a Course'} back={()=>{ setEditingCourseId(null); setScreen('admin'); }}/>
       <div className="max-w-2xl mx-auto p-4 space-y-4 pb-8 safe-bottom">
+        {/* ── AI Course Search ──────────────────────────────────────────── */}
+        <div className="rounded-2xl p-4 border border-[#C9A227]/40" style={{background:'rgba(201,162,39,0.07)'}}>
+          <div className="text-xs font-bold text-[#C9A227] tracking-widest uppercase mb-1 flex items-center gap-2">
+            🤖 AI Course Search
+          </div>
+          <p className="text-xs text-white/40 mb-3">
+            Type a course name — we&apos;ll fetch its scorecard (pars, yardages, slope &amp; rating, hole HDCP) and load it into the form below for review. Check the slope, rating and hole HDCP in the preview before loading: a wrong slope or a swapped HDCP breaks every net score.
+          </p>
+          <div className="flex gap-2">
+            <input
+              value={aiQuery} onChange={e=>setAiQuery(e.target.value)}
+              onKeyDown={e=>e.key==='Enter'&&searchAiCourse()}
+              placeholder="Course name, e.g. TPC Sawgrass…"
+              className="flex-1 min-w-0 px-3 py-3 rounded-xl text-white text-base border border-white/10 outline-none"
+              style={{background:'rgba(255,255,255,0.07)'}}/>
+            <Btn color="gold" onClick={searchAiCourse} disabled={!aiQuery.trim()||aiStatus==='searching'} className="shrink-0 px-4">
+              {aiStatus==='searching' ? 'Searching…' : 'Search'}
+            </Btn>
+          </div>
+          {aiStatus==='searching'&&(
+            <div className="mt-2 text-xs text-[#C9A227] font-bold text-center animate-pulse">Searching for scorecard…</div>
+          )}
+          {aiResults.length>0&&(
+            <div className="mt-2 space-y-1.5">
+              <p className="text-xs text-white/40">Tap a result to preview the full scorecard before loading it.</p>
+              {aiResults.map((c,ci)=>{
+                const expanded = aiExpanded===ci;
+                return (
+                  <div key={ci} className="rounded-xl border border-white/5 overflow-hidden" style={{background:'rgba(255,255,255,0.04)'}}>
+                    <button onClick={()=>setAiExpanded(expanded?null:ci)}
+                      className="w-full text-left px-3 py-3 text-sm text-white hover:bg-white/10 transition-all min-h-[44px]">
+                      <span className="font-semibold text-white block">{c.name} <span className="text-white/40 font-normal">{expanded?'▾':'▸'}</span></span>
+                      {c.location&&<span className="text-xs text-white/40 block">{c.location}</span>}
+                      <span className="text-xs text-white/50 block mt-0.5">
+                        {c.tees.map(t=>{
+                          const yds=t.holes.reduce((s,h)=>s+(h.yards??0),0);
+                          return `${t.name} · ${t.par>0?`P${t.par}`:'Par —'} · ${yds?`${yds.toLocaleString()}y`:'—'} · Slope ${t.slope>0?t.slope:'not found'} / Rating ${t.rating>0?t.rating:'not found'}`;
+                        }).join('  |  ')}
+                      </span>
+                    </button>
+                    {expanded&&(
+                      <div className="px-3 pb-3 space-y-3">
+                        {c.tees.map((t,ti)=>{
+                          const front=t.holes.slice(0,9), back=t.holes.slice(9,18);
+                          const sum=(hs: typeof front)=>({par:hs.some(h=>!h.par)?0:hs.reduce((s,h)=>s+(h.par??0),0),yds:hs.reduce((s,h)=>s+(h.yards??0),0)});
+                          const f=sum(front), b=sum(back);
+                          const missingHdcp=t.holes.filter(h=>!h.rank).map(h=>h.h);
+                          return (
+                            <div key={ti}>
+                              <div className="text-xs font-bold text-[#C9A227] mb-1.5">
+                                {t.name} · Slope {t.slope>0?t.slope:<span className="text-amber-300">not found</span>} · Rating {t.rating>0?t.rating:<span className="text-amber-300">not found</span>}
+                              </div>
+                              {([['Front 9',front,f],['Back 9',back,b]] as const).map(([label,hs,tot])=>(
+                                <div key={label} className="mb-1.5">
+                                  <div className="text-[11px] font-bold text-white/40 mb-1">{label} — Par {tot.par>0?tot.par:'—'} · {tot.yds?`${tot.yds.toLocaleString()}y`:'—'}</div>
+                                  <div className="grid grid-cols-3 gap-1">
+                                    {hs.map(h=>(
+                                      <div key={h.h} className="rounded-md px-1.5 py-1 text-center text-[11px] text-white/70" style={{background:'rgba(255,255,255,0.05)'}}>
+                                        <span className="text-white/40">H{h.h}</span> · P{h.par||'—'} · {h.yards?`${h.yards}y`:'—'} · <span className={h.rank?'':'text-amber-300 font-bold'}>HDCP {h.rank||'—'}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              ))}
+                              {(missingHdcp.length>0||!t.slope||!t.rating)&&(
+                                <div className="text-[11px] font-bold text-amber-300">
+                                  ⚠ Missing for this tee: {[
+                                    !t.slope?'slope':'',
+                                    !t.rating?'rating':'',
+                                    missingHdcp.length?`hole HDCP (${missingHdcp.map(h=>'H'+h).join(', ')})`:'',
+                                  ].filter(Boolean).join(' + ')} — enter manually in the form below after loading.
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                        <p className="text-xs text-amber-300/80">⚠ AI estimate — check the slope, rating, pars, yardages &amp; hole HDCP above. After loading, any wrong value can be corrected in the table below before saving.</p>
+                        <div className="flex gap-2">
+                          <Btn color="gold" onClick={()=>loadAiCourse(c)} className="flex-1">Load this course</Btn>
+                          <Btn color="ghost" onClick={()=>setAiExpanded(null)} className="shrink-0 px-4">Close</Btn>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {aiStatus==='done'&&aiResults.length===0&&(
+            <div className="mt-2 space-y-1.5">
+              <div className="rounded-xl p-2 text-xs font-bold text-emerald-300 text-center" style={{background:'rgba(16,185,129,0.1)'}}>
+                ✓ Scorecard loaded — review the table below then save
+              </div>
+              {manualCourse.source==='ai-estimate'&&(
+                <div className="rounded-xl p-2 text-xs font-bold text-amber-300 text-center" style={{background:'rgba(245,158,11,0.12)'}}>
+                  ⚠ AI estimate — pars &amp; yardages are AI-generated. Verify against the scorecard before play.
+                </div>
+              )}
+            </div>
+          )}
+          {aiStatus==='error'&&(
+            <div className="mt-2 rounded-xl p-2 text-xs font-bold text-orange-300 text-center" style={{background:'rgba(249,115,22,0.1)'}}>
+              {aiError || 'Search failed — please try again.'}
+            </div>
+          )}
+        </div>
+
         {/* ── Course Data Import ────────────────────────────────────────── */}
         <div className="rounded-2xl p-4 border border-blue-500/30" style={{background:'rgba(30,64,175,0.07)'}}>
           <div className="text-xs font-bold text-blue-300 tracking-widest uppercase mb-1 flex items-center gap-2">
@@ -3752,6 +3960,11 @@ function GolfScoringApp() {
 
         <Card className="p-5">
           <p className="text-xs text-white/40 mb-4">{editingCourseId ? 'Edit tee data below. Saving will instantly recalculate handicap strokes for all matches on this course.' : 'Review or enter course details manually. All preset courses are already available.'}</p>
+          {manualCourse.source==='ai-estimate'&&(
+            <div className="rounded-xl p-2.5 text-xs font-bold text-amber-300 mb-4" style={{background:'rgba(245,158,11,0.12)'}}>
+              ⚠ AI estimate — slope, rating, pars, yardages &amp; hole HDCP below are AI-generated. Verify against the scorecard before saving: a wrong slope or swapped HDCP breaks every net score.
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3 mb-4">
             <Inp label="Course Name" value={manualCourse.name} onChange={v=>setManualCourse(c=>({...c,name:v}))} placeholder="e.g. Pebble Beach"/>
             <Inp label="Location" value={manualCourse.location} onChange={v=>setManualCourse(c=>({...c,location:v}))} placeholder="e.g. Pebble Beach, CA"/>
@@ -3762,6 +3975,19 @@ function GolfScoringApp() {
                 <span className="font-bebas font-bold text-blue-300">Tee {ti+1}: {t.name||'(unnamed)'}</span>
                 {manualCourse.tees.length>1&&<button onClick={()=>setManualCourse(c=>({...c,tees:c.tees.filter((_,i)=>i!==ti)}))} className="text-xs text-red-400 font-semibold">Remove</button>}
               </div>
+              {manualCourse.source==='ai-estimate'&&(()=>{ 
+                const missing: string[] = [];
+                if (!t.slope) missing.push('slope');
+                if (!t.rating) missing.push('rating');
+                if (t.holes.some(h=>!h.rank)) missing.push('hole HDCP');
+                if (t.holes.some(h=>!h.par)) missing.push('par');
+                if (!missing.length) return null;
+                return (
+                  <div className="rounded-xl p-2.5 text-xs font-bold text-amber-300 mb-3" style={{background:'rgba(245,158,11,0.12)'}}>
+                    ⚠ Missing handicap data — {missing.join(' + ')} not found. Enter manually below: handicaps can&apos;t be computed without them.
+                  </div>
+                );
+              })()}
               <div className="grid grid-cols-4 gap-2 mb-2">
                 {([['Color','name','text','Black'],['Slope (M)','slope','number','113'],['Rating (M)','rating','number','72.0'],['Par','par','number','72']] as const).map(([lbl,key,type,ph])=>(
                   <Inp key={key} label={lbl} type={type} value={(t as any)[key]} placeholder={ph}
