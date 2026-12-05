@@ -28,6 +28,11 @@
     //     Firebase Auth (or a server gate) — that is a follow-up, not
     //     something rules alone can provide. Treat the passcodes as
     //     "keep honest people honest", not as secrets.
+    //   - `courseSearchCache/*` holds cached course-search results written
+    //     by /api/course-search (public course data + timestamps, no user
+    //     data). It is open like the rest of this app's trees; the route
+    //     validates cached entries on read, so a junk write reads back as a
+    //     cache miss rather than as course data.
     //   - No `.validate` on tournament writes: legacy tournaments in the
     //     live database may predate some fields, and a strict validate rule
     //     would make those tournaments uneditable. Revisit once the live
@@ -36,6 +41,8 @@
     // DATA MODEL (from components/GolfScoringApp.tsx):
     //   tournaments/<6-char id>  — whole Tournament object (incl. passcodes)
     //   scores/<tournId>/<matchId>/<playerId>/<holeIdx 0-17> — number 1-30
+    //   courseSearchCache/queries/<slug> | opengolfapi/<id> | golfcore/<slug>
+    //     — { value: mapped course(s), cachedAt: ms } (see Lib/courseSources.ts)
 
     "tournaments": {
       "$tid": {
@@ -56,6 +63,11 @@
           }
         }
       }
+    },
+
+    "courseSearchCache": {
+      ".read": true,
+      ".write": true
     }
   }
 }
