@@ -1661,6 +1661,7 @@ function GolfScoringApp() {
   // manual form below with source 'ai-estimate' so the UI can label them.
   const [aiQuery, setAiQuery]         = useState('');
   const [aiResults, setAiResults]     = useState<Course[]>([]);
+  const [aiExpanded, setAiExpanded]   = useState<number | null>(null);
   const [aiStatus, setAiStatus]       = useState<'idle'|'searching'|'done'|'error'>('idle');
   const [aiError, setAiError]         = useState('');
   const unsubRef = useRef<(()=>void)|null>(null);
@@ -2816,10 +2817,13 @@ function GolfScoringApp() {
     }
   };
 
-  /** Load an AI result into the manual form below for review before saving. */
+  /** Load an AI result into the manual form below for review before saving.
+   *  Nothing is committed here — every hole's par/yardage stays editable
+   *  inline in the form, so a wrong hole can be corrected before saving. */
   const loadAiCourse = (course: Course) => {
     setManualCourse({ ...course, id: '' });
     setAiResults([]);
+    setAiExpanded(null);
     setAiStatus('done');
     showToast(`Loaded ${course.tees.length} tee${course.tees.length !== 1 ? 's' : ''} — AI estimate, verify before play`, 'info');
   };
@@ -3613,7 +3617,7 @@ function GolfScoringApp() {
         <div className="rounded-2xl p-4 card-dark">
           <div className="flex items-center justify-between mb-1">
             <h2 className="font-bebas font-bold text-white text-lg">Courses & Tees</h2>
-            <Btn color="teal" sm onClick={()=>{ setAiStatus('idle'); setAiResults([]); setAiError(''); setScreen('courseSearch'); }}>
+            <Btn color="teal" sm onClick={()=>{ setAiStatus('idle'); setAiResults([]); setAiExpanded(null); setAiError(''); setScreen('courseSearch'); }}>
               <span className="flex items-center gap-1"><Plus className="w-3 h-3"/>Add Course</span>
             </Btn>
           </div>
@@ -3632,7 +3636,7 @@ function GolfScoringApp() {
                   <button onClick={()=>{
                     setManualCourse(c);
                     setEditingCourseId(c.id);
-                    setAiStatus('idle'); setAiResults([]); setAiError('');
+                    setAiStatus('idle'); setAiResults([]); setAiExpanded(null); setAiError('');
                     setScanImg(null); setScanStatus('idle'); setScanPct(0);
                     setScreen('courseSearch');
                   }} className="p-1.5 text-white/30 hover:text-teal-400" title="Edit course">
@@ -3721,21 +3725,56 @@ function GolfScoringApp() {
           )}
           {aiResults.length>0&&(
             <div className="mt-2 space-y-1.5">
-              {aiResults.map((c,ci)=>(
-                <button key={ci} onClick={()=>loadAiCourse(c)}
-                  className="w-full text-left px-3 py-3 rounded-xl text-sm text-white hover:bg-white/10 border border-white/5 transition-all min-h-[44px]"
-                  style={{background:'rgba(255,255,255,0.04)'}}>
-                  <span className="font-semibold text-white block">{c.name}</span>
-                  {c.location&&<span className="text-xs text-white/40 block">{c.location}</span>}
-                  <span className="text-xs text-white/50 block mt-0.5">
-                    {c.tees.map(t=>{
-                      const yds=t.holes.reduce((s,h)=>s+(h.yards??0),0);
-                      return `${t.name} · P${t.par} · ${yds.toLocaleString()}y · ${t.slope}/${t.rating}`;
-                    }).join('  |  ')}
-                  </span>
-                  <span className="text-xs text-amber-300/80 block mt-0.5">Tap to load — AI estimate, verify before play</span>
-                </button>
-              ))}
+              <p className="text-xs text-white/40">Tap a result to preview the full scorecard before loading it.</p>
+              {aiResults.map((c,ci)=>{
+                const expanded = aiExpanded===ci;
+                return (
+                  <div key={ci} className="rounded-xl border border-white/5 overflow-hidden" style={{background:'rgba(255,255,255,0.04)'}}>
+                    <button onClick={()=>setAiExpanded(expanded?null:ci)}
+                      className="w-full text-left px-3 py-3 text-sm text-white hover:bg-white/10 transition-all min-h-[44px]">
+                      <span className="font-semibold text-white block">{c.name} <span className="text-white/40 font-normal">{expanded?'▾':'▸'}</span></span>
+                      {c.location&&<span className="text-xs text-white/40 block">{c.location}</span>}
+                      <span className="text-xs text-white/50 block mt-0.5">
+                        {c.tees.map(t=>{
+                          const yds=t.holes.reduce((s,h)=>s+(h.yards??0),0);
+                          return `${t.name} · P${t.par} · ${yds.toLocaleString()}y · ${t.slope}/${t.rating}`;
+                        }).join('  |  ')}
+                      </span>
+                    </button>
+                    {expanded&&(
+                      <div className="px-3 pb-3 space-y-3">
+                        {c.tees.map((t,ti)=>{
+                          const front=t.holes.slice(0,9), back=t.holes.slice(9,18);
+                          const sum=(hs: typeof front)=>({par:hs.reduce((s,h)=>s+(h.par??0),0),yds:hs.reduce((s,h)=>s+(h.yards??0),0)});
+                          const f=sum(front), b=sum(back);
+                          return (
+                            <div key={ti}>
+                              <div className="text-xs font-bold text-[#C9A227] mb-1.5">{t.name} · Slope {t.slope} · Rating {t.rating}</div>
+                              {([['Front 9',front,f],['Back 9',back,b]] as const).map(([label,hs,tot])=>(
+                                <div key={label} className="mb-1.5">
+                                  <div className="text-[11px] font-bold text-white/40 mb-1">{label} — Par {tot.par} · {tot.yds.toLocaleString()}y</div>
+                                  <div className="grid grid-cols-3 gap-1">
+                                    {hs.map(h=>(
+                                      <div key={h.h} className="rounded-md px-1.5 py-1 text-center text-[11px] text-white/70" style={{background:'rgba(255,255,255,0.05)'}}>
+                                        <span className="text-white/40">H{h.h}</span> · P{h.par} · {h.yards?`${h.yards}y`:'—'}
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })}
+                        <p className="text-xs text-amber-300/80">⚠ AI estimate — check the pars &amp; yardages above. After loading, any wrong hole can be corrected in the table below before saving.</p>
+                        <div className="flex gap-2">
+                          <Btn color="gold" onClick={()=>loadAiCourse(c)} className="flex-1">Load this course</Btn>
+                          <Btn color="ghost" onClick={()=>setAiExpanded(null)} className="shrink-0 px-4">Close</Btn>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
           {aiStatus==='done'&&aiResults.length===0&&(
