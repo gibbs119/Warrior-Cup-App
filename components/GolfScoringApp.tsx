@@ -2751,7 +2751,13 @@ function GolfScoringApp() {
    *  returned scorecards into Course objects. The API returns LLM-generated
    *  pars/yardages, so every result is flagged source 'ai-estimate' and the
    *  UI labels it "AI estimate — verify before play". Handles the rate-limit
-   *  (429) and error responses without touching the scoring flow. */
+   *  (429) and error responses without touching the scoring flow.
+   *
+   *  HANDICAP RULE: never invent handicap data. A missing slope, rating, par
+   *  or hole HDCP stays 0 ("not found") and the UI flags it for manual entry
+   *  — a defaulted slope (e.g. 113) or a sequential 1–18 HDCP would silently
+   *  break every net score, because course handicap is round(HI × slope/113)
+   *  and strokes fall on holes by HDCP rank. */
   const normalizeAiCourse = (raw: any): Course | null => {
     if (!raw || typeof raw.name !== 'string' || !raw.name.trim() || !Array.isArray(raw.tees) || !raw.tees.length) return null;
     const tees: Tee[] = [];
@@ -2760,20 +2766,23 @@ function GolfScoringApp() {
       const holes: Hole[] = rt.holes
         .filter((h: any) => h && typeof h.h === 'number')
         .sort((a: any, b: any) => a.h - b.h)
-        .map((h: any, i: number) => ({
+        .map((h: any) => ({
           h: h.h,
-          par: typeof h.par === 'number' && h.par > 0 ? h.par : 4,
+          par: typeof h.par === 'number' && h.par > 0 ? h.par : 0,
           yards: typeof h.yards === 'number' && h.yards > 0 ? h.yards : 0,
-          rank: typeof h.rank === 'number' && h.rank > 0 ? h.rank : i + 1,
-          rankW: typeof h.rank === 'number' && h.rank > 0 ? h.rank : i + 1,
+          // rank is the hole handicap index (1 = hardest). 0 in the API
+          // response means unknown — keep it 0 so the UI flags it, never
+          // substitute a sequential 1–18.
+          rank: typeof h.rank === 'number' && h.rank >= 1 && h.rank <= 18 ? h.rank : 0,
+          rankW: typeof h.rank === 'number' && h.rank >= 1 && h.rank <= 18 ? h.rank : 0,
         }));
       if (!holes.length) continue;
-      const par = holes.reduce((s, h) => s + h.par, 0);
+      const parTotal = holes.some(h => !h.par) ? 0 : holes.reduce((s, h) => s + h.par, 0);
       tees.push({
         name: String(rt.name ?? 'Blue'),
-        slope: typeof rt.slope === 'number' ? rt.slope : 113,
-        rating: typeof rt.rating === 'number' ? rt.rating : 72,
-        par: typeof rt.par === 'number' && rt.par > 0 ? rt.par : par,
+        slope: typeof rt.slope === 'number' && rt.slope > 0 ? rt.slope : 0,
+        rating: typeof rt.rating === 'number' && rt.rating > 0 ? rt.rating : 0,
+        par: typeof rt.par === 'number' && rt.par > 0 ? rt.par : parTotal,
         holes,
       });
     }
@@ -3629,6 +3638,7 @@ function GolfScoringApp() {
                 <div>
                   <div className="font-bold text-white text-sm">{c.name}
                     {c.source==='ai-estimate'&&<span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold text-amber-300 align-middle" style={{background:'rgba(245,158,11,0.15)'}}>AI estimate</span>}
+                    {c.source==='ai-estimate'&&c.tees?.some(t=>!t.slope)&&<span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold text-amber-300 align-middle" style={{background:'rgba(245,158,11,0.15)'}}>check slope</span>}
                   </div>
                   {c.location&&<div className="text-xs text-white/30">{c.location}</div>}
                 </div>
@@ -3707,7 +3717,7 @@ function GolfScoringApp() {
             🤖 AI Course Search
           </div>
           <p className="text-xs text-white/40 mb-3">
-            Type a course name — we&apos;ll fetch its scorecard (pars, yardages, slope &amp; rating) and load it into the form below for review. Fastest way to add a new course at the first tee.
+            Type a course name — we&apos;ll fetch its scorecard (pars, yardages, slope &amp; rating, hole HDCP) and load it into the form below for review. Check the slope, rating and hole HDCP in the preview before loading: a wrong slope or a swapped HDCP breaks every net score.
           </p>
           <div className="flex gap-2">
             <input
@@ -3737,7 +3747,7 @@ function GolfScoringApp() {
                       <span className="text-xs text-white/50 block mt-0.5">
                         {c.tees.map(t=>{
                           const yds=t.holes.reduce((s,h)=>s+(h.yards??0),0);
-                          return `${t.name} · P${t.par} · ${yds.toLocaleString()}y · ${t.slope}/${t.rating}`;
+                          return `${t.name} · ${t.par>0?`P${t.par}`:'Par —'} · ${yds?`${yds.toLocaleString()}y`:'—'} · Slope ${t.slope>0?t.slope:'not found'} / Rating ${t.rating>0?t.rating:'not found'}`;
                         }).join('  |  ')}
                       </span>
                     </button>
@@ -3745,27 +3755,39 @@ function GolfScoringApp() {
                       <div className="px-3 pb-3 space-y-3">
                         {c.tees.map((t,ti)=>{
                           const front=t.holes.slice(0,9), back=t.holes.slice(9,18);
-                          const sum=(hs: typeof front)=>({par:hs.reduce((s,h)=>s+(h.par??0),0),yds:hs.reduce((s,h)=>s+(h.yards??0),0)});
+                          const sum=(hs: typeof front)=>({par:hs.some(h=>!h.par)?0:hs.reduce((s,h)=>s+(h.par??0),0),yds:hs.reduce((s,h)=>s+(h.yards??0),0)});
                           const f=sum(front), b=sum(back);
+                          const missingHdcp=t.holes.filter(h=>!h.rank).map(h=>h.h);
                           return (
                             <div key={ti}>
-                              <div className="text-xs font-bold text-[#C9A227] mb-1.5">{t.name} · Slope {t.slope} · Rating {t.rating}</div>
+                              <div className="text-xs font-bold text-[#C9A227] mb-1.5">
+                                {t.name} · Slope {t.slope>0?t.slope:<span className="text-amber-300">not found</span>} · Rating {t.rating>0?t.rating:<span className="text-amber-300">not found</span>}
+                              </div>
                               {([['Front 9',front,f],['Back 9',back,b]] as const).map(([label,hs,tot])=>(
                                 <div key={label} className="mb-1.5">
-                                  <div className="text-[11px] font-bold text-white/40 mb-1">{label} — Par {tot.par} · {tot.yds.toLocaleString()}y</div>
+                                  <div className="text-[11px] font-bold text-white/40 mb-1">{label} — Par {tot.par>0?tot.par:'—'} · {tot.yds?`${tot.yds.toLocaleString()}y`:'—'}</div>
                                   <div className="grid grid-cols-3 gap-1">
                                     {hs.map(h=>(
                                       <div key={h.h} className="rounded-md px-1.5 py-1 text-center text-[11px] text-white/70" style={{background:'rgba(255,255,255,0.05)'}}>
-                                        <span className="text-white/40">H{h.h}</span> · P{h.par} · {h.yards?`${h.yards}y`:'—'}
+                                        <span className="text-white/40">H{h.h}</span> · P{h.par||'—'} · {h.yards?`${h.yards}y`:'—'} · <span className={h.rank?'':'text-amber-300 font-bold'}>HDCP {h.rank||'—'}</span>
                                       </div>
                                     ))}
                                   </div>
                                 </div>
                               ))}
+                              {(missingHdcp.length>0||!t.slope||!t.rating)&&(
+                                <div className="text-[11px] font-bold text-amber-300">
+                                  ⚠ Missing for this tee: {[
+                                    !t.slope?'slope':'',
+                                    !t.rating?'rating':'',
+                                    missingHdcp.length?`hole HDCP (${missingHdcp.map(h=>'H'+h).join(', ')})`:'',
+                                  ].filter(Boolean).join(' + ')} — enter manually in the form below after loading.
+                                </div>
+                              )}
                             </div>
                           );
                         })}
-                        <p className="text-xs text-amber-300/80">⚠ AI estimate — check the pars &amp; yardages above. After loading, any wrong hole can be corrected in the table below before saving.</p>
+                        <p className="text-xs text-amber-300/80">⚠ AI estimate — check the slope, rating, pars, yardages &amp; hole HDCP above. After loading, any wrong value can be corrected in the table below before saving.</p>
                         <div className="flex gap-2">
                           <Btn color="gold" onClick={()=>loadAiCourse(c)} className="flex-1">Load this course</Btn>
                           <Btn color="ghost" onClick={()=>setAiExpanded(null)} className="shrink-0 px-4">Close</Btn>
@@ -3940,7 +3962,7 @@ function GolfScoringApp() {
           <p className="text-xs text-white/40 mb-4">{editingCourseId ? 'Edit tee data below. Saving will instantly recalculate handicap strokes for all matches on this course.' : 'Review or enter course details manually. All preset courses are already available.'}</p>
           {manualCourse.source==='ai-estimate'&&(
             <div className="rounded-xl p-2.5 text-xs font-bold text-amber-300 mb-4" style={{background:'rgba(245,158,11,0.12)'}}>
-              ⚠ AI estimate — pars &amp; yardages below are AI-generated. Verify against the scorecard before saving.
+              ⚠ AI estimate — slope, rating, pars, yardages &amp; hole HDCP below are AI-generated. Verify against the scorecard before saving: a wrong slope or swapped HDCP breaks every net score.
             </div>
           )}
           <div className="grid grid-cols-2 gap-3 mb-4">
@@ -3953,6 +3975,19 @@ function GolfScoringApp() {
                 <span className="font-bebas font-bold text-blue-300">Tee {ti+1}: {t.name||'(unnamed)'}</span>
                 {manualCourse.tees.length>1&&<button onClick={()=>setManualCourse(c=>({...c,tees:c.tees.filter((_,i)=>i!==ti)}))} className="text-xs text-red-400 font-semibold">Remove</button>}
               </div>
+              {manualCourse.source==='ai-estimate'&&(()=>{ 
+                const missing: string[] = [];
+                if (!t.slope) missing.push('slope');
+                if (!t.rating) missing.push('rating');
+                if (t.holes.some(h=>!h.rank)) missing.push('hole HDCP');
+                if (t.holes.some(h=>!h.par)) missing.push('par');
+                if (!missing.length) return null;
+                return (
+                  <div className="rounded-xl p-2.5 text-xs font-bold text-amber-300 mb-3" style={{background:'rgba(245,158,11,0.12)'}}>
+                    ⚠ Missing handicap data — {missing.join(' + ')} not found. Enter manually below: handicaps can&apos;t be computed without them.
+                  </div>
+                );
+              })()}
               <div className="grid grid-cols-4 gap-2 mb-2">
                 {([['Color','name','text','Black'],['Slope (M)','slope','number','113'],['Rating (M)','rating','number','72.0'],['Par','par','number','72']] as const).map(([lbl,key,type,ph])=>(
                   <Inp key={key} label={lbl} type={type} value={(t as any)[key]} placeholder={ph}
