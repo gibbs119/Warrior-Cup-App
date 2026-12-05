@@ -13,7 +13,19 @@ import { ref, onValue, set, get, update, remove, runTransaction } from 'firebase
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface Hole { h: number; par: number; yards: number; rank: number; rankW?: number; }
 interface Tee  { name: string; slope: number; rating: number; slopeW?: number; ratingW?: number; par: number; holes: Hole[]; }
-interface Course { id: string; name: string; location: string; tees: Tee[]; source?: 'ai-estimate'; }
+interface Course { id: string; name: string; location: string; tees: Tee[]; source?: 'ai-estimate' | 'opengolfapi' | 'golfcore'; }
+
+// Where a loaded course's numbers came from. Free sources (OpenGolfAPI /
+// GolfCore) are community data, not the USGA record — the UI labels them so
+// the reviewer knows to spot-check rating/slope, and never calls them
+// "AI estimate" (that label is reserved for the Anthropic fallback).
+const SOURCE_LABELS: Record<string, string> = { 'ai-estimate': 'AI estimate', 'opengolfapi': 'OpenGolfAPI', 'golfcore': 'GolfCore' };
+function sourceLabel(source?: string): string { return SOURCE_LABELS[source ?? ''] ?? 'AI estimate'; }
+function sourceBlurb(source?: string): string {
+  return source === 'opengolfapi' || source === 'golfcore'
+    ? 'community data (not the USGA record)'
+    : 'AI-generated';
+}
 interface Player { id: string; name: string; handicapIndex: number; gender?: 'M' | 'F'; stats: { matchesPlayed: number; matchesWon: number; pointsContributed: number; netUnderPar: number; skinsWon: number; }; }
 interface Match  {
   id: string; format: string; startHole: number; holes: number;
@@ -1657,8 +1669,9 @@ function GolfScoringApp() {
   const [urlInput, setUrlInput]       = useState('');
   const [urlResults, setUrlResults]   = useState<{title:string;snippet:string}[]>([]);
   const [urlStatus, setUrlStatus]     = useState<'idle'|'searching'|'loading'|'done'|'error'>('idle');
-  // AI course search (S1) — calls /api/course-search; results load into the
-  // manual form below with source 'ai-estimate' so the UI can label them.
+  // Course search (S1) — calls /api/course-search; results load into the
+  // manual form below with a source ('opengolfapi' | 'golfcore' |
+  // 'ai-estimate') so the UI can label them.
   const [aiQuery, setAiQuery]         = useState('');
   const [aiResults, setAiResults]     = useState<Course[]>([]);
   const [aiExpanded, setAiExpanded]   = useState<number | null>(null);
@@ -2747,11 +2760,14 @@ function GolfScoringApp() {
     } catch(e) { console.error('Wiki article:', e); setUrlStatus('error'); }
   };
 
-  /** AI course search — POSTs to /api/course-search and normalises the
-   *  returned scorecards into Course objects. The API returns LLM-generated
-   *  pars/yardages, so every result is flagged source 'ai-estimate' and the
-   *  UI labels it "AI estimate — verify before play". Handles the rate-limit
-   *  (429) and error responses without touching the scoring flow.
+  /** Course search — POSTs to /api/course-search and normalises the
+   *  returned scorecards into Course objects. The API serves free sources
+   *  first (OpenGolfAPI, cross-checked against GolfCore) and falls back to
+   *  an LLM estimate only when neither has the course, so every result
+   *  carries its source and the UI labels it — "OpenGolfAPI" /
+   *  "GolfCore" / "AI estimate" — with "verify before play" in all cases.
+   *  Handles the rate-limit (429) and error responses without touching
+   *  the scoring flow.
    *
    *  HANDICAP RULE: never invent handicap data. A missing slope, rating, par
    *  or hole HDCP stays 0 ("not found") and the UI flags it for manual entry
@@ -2787,7 +2803,11 @@ function GolfScoringApp() {
       });
     }
     if (!tees.length) return null;
-    return { id: '', name: raw.name.trim(), location: typeof raw.location === 'string' ? raw.location : '', tees, source: 'ai-estimate' };
+    // Keep the API's own source label — 'opengolfapi' | 'golfcore' |
+    // 'ai-estimate'. Anything else (or a missing source) is treated as an
+    // AI estimate, so an unverified result is never shown as sourced data.
+    const source = raw.source === 'opengolfapi' || raw.source === 'golfcore' ? raw.source : 'ai-estimate';
+    return { id: '', name: raw.name.trim(), location: typeof raw.location === 'string' ? raw.location : '', tees, source };
   };
 
   const searchAiCourse = async () => {
@@ -2826,7 +2846,7 @@ function GolfScoringApp() {
     }
   };
 
-  /** Load an AI result into the manual form below for review before saving.
+  /** Load a search result into the manual form below for review before saving.
    *  Nothing is committed here — every hole's par/yardage stays editable
    *  inline in the form, so a wrong hole can be corrected before saving. */
   const loadAiCourse = (course: Course) => {
@@ -2834,7 +2854,7 @@ function GolfScoringApp() {
     setAiResults([]);
     setAiExpanded(null);
     setAiStatus('done');
-    showToast(`Loaded ${course.tees.length} tee${course.tees.length !== 1 ? 's' : ''} — AI estimate, verify before play`, 'info');
+    showToast(`Loaded ${course.tees.length} tee${course.tees.length !== 1 ? 's' : ''} — ${sourceLabel(course.source)}, verify before play`, 'info');
   };
 
   const runScan = async () => {
@@ -3637,8 +3657,8 @@ function GolfScoringApp() {
               <div className="flex items-center justify-between mb-2">
                 <div>
                   <div className="font-bold text-white text-sm">{c.name}
-                    {c.source==='ai-estimate'&&<span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold text-amber-300 align-middle" style={{background:'rgba(245,158,11,0.15)'}}>AI estimate</span>}
-                    {c.source==='ai-estimate'&&c.tees?.some(t=>!t.slope)&&<span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold text-amber-300 align-middle" style={{background:'rgba(245,158,11,0.15)'}}>check slope</span>}
+                    {c.source&&<span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold text-amber-300 align-middle" style={{background:'rgba(245,158,11,0.15)'}}>{sourceLabel(c.source)}</span>}
+                    {c.tees?.some(t=>!t.slope)&&<span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold text-amber-300 align-middle" style={{background:'rgba(245,158,11,0.15)'}}>check slope</span>}
                   </div>
                   {c.location&&<div className="text-xs text-white/30">{c.location}</div>}
                 </div>
@@ -3787,7 +3807,7 @@ function GolfScoringApp() {
                             </div>
                           );
                         })}
-                        <p className="text-xs text-amber-300/80">⚠ AI estimate — check the slope, rating, pars, yardages &amp; hole HDCP above. After loading, any wrong value can be corrected in the table below before saving.</p>
+                        <p className="text-xs text-amber-300/80">⚠ {sourceLabel(c.source)} — check the slope, rating, pars, yardages &amp; hole HDCP above. After loading, any wrong value can be corrected in the table below before saving. {c.source!=='ai-estimate'&&<>Verify rating/slope at <a href="https://ncrdb.usga.org/" target="_blank" rel="noreferrer" className="underline">ncrdb.usga.org</a> — free sources are not the USGA record.</>}</p>
                         <div className="flex gap-2">
                           <Btn color="gold" onClick={()=>loadAiCourse(c)} className="flex-1">Load this course</Btn>
                           <Btn color="ghost" onClick={()=>setAiExpanded(null)} className="shrink-0 px-4">Close</Btn>
@@ -3804,9 +3824,9 @@ function GolfScoringApp() {
               <div className="rounded-xl p-2 text-xs font-bold text-emerald-300 text-center" style={{background:'rgba(16,185,129,0.1)'}}>
                 ✓ Scorecard loaded — review the table below then save
               </div>
-              {manualCourse.source==='ai-estimate'&&(
+              {manualCourse.source&&(
                 <div className="rounded-xl p-2 text-xs font-bold text-amber-300 text-center" style={{background:'rgba(245,158,11,0.12)'}}>
-                  ⚠ AI estimate — pars &amp; yardages are AI-generated. Verify against the scorecard before play.
+                  ⚠ {sourceLabel(manualCourse.source)} — pars &amp; yardages are {sourceBlurb(manualCourse.source)}. Verify against the scorecard before play.
                 </div>
               )}
             </div>
@@ -3960,9 +3980,9 @@ function GolfScoringApp() {
 
         <Card className="p-5">
           <p className="text-xs text-white/40 mb-4">{editingCourseId ? 'Edit tee data below. Saving will instantly recalculate handicap strokes for all matches on this course.' : 'Review or enter course details manually. All preset courses are already available.'}</p>
-          {manualCourse.source==='ai-estimate'&&(
+          {manualCourse.source&&(
             <div className="rounded-xl p-2.5 text-xs font-bold text-amber-300 mb-4" style={{background:'rgba(245,158,11,0.12)'}}>
-              ⚠ AI estimate — slope, rating, pars, yardages &amp; hole HDCP below are AI-generated. Verify against the scorecard before saving: a wrong slope or swapped HDCP breaks every net score.
+              ⚠ {sourceLabel(manualCourse.source)} — slope, rating, pars, yardages &amp; hole HDCP below are {sourceBlurb(manualCourse.source)}. Verify against the scorecard before saving: a wrong slope or swapped HDCP breaks every net score.
             </div>
           )}
           <div className="grid grid-cols-2 gap-3 mb-4">
@@ -3975,7 +3995,7 @@ function GolfScoringApp() {
                 <span className="font-bebas font-bold text-blue-300">Tee {ti+1}: {t.name||'(unnamed)'}</span>
                 {manualCourse.tees.length>1&&<button onClick={()=>setManualCourse(c=>({...c,tees:c.tees.filter((_,i)=>i!==ti)}))} className="text-xs text-red-400 font-semibold">Remove</button>}
               </div>
-              {manualCourse.source==='ai-estimate'&&(()=>{ 
+              {manualCourse.source&&(()=>{ 
                 const missing: string[] = [];
                 if (!t.slope) missing.push('slope');
                 if (!t.rating) missing.push('rating');
