@@ -14,8 +14,9 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
-  maximumScale: 1,
-  userScalable: false,
+  // NOTE: maximumScale: 1 / userScalable: false were removed (Dec 2026) —
+  // they blocked pinch-to-zoom, a WCAG 1.4.4 failure and a real annoyance
+  // on a sunny golf course. Keep viewportFit: 'cover' for safe areas.
   viewportFit: 'cover',
   themeColor: '#060E1C',
 };

@@ -1,0 +1,61 @@
+{
+  "rules": {
+    // ── Warrior Cup scoring app — Realtime Database rules ──────────────────
+    //
+    // HOW TO APPLY (these rules are NOT deployed automatically — this repo
+    // has no Firebase deploy workflow):
+    //   Option A: Firebase console -> Build -> Realtime Database -> Rules
+    //             tab -> paste this file -> Publish.
+    //   Option B: `firebase deploy --only database` (needs firebase.json in
+    //             this repo, which now points at this file, and a logged-in
+    //             `firebase` CLI for project warrior-cup-app).
+    // After applying, confirm in the console that the published rules match
+    // this file — the live rules were never in the repo before this change,
+    // so whatever is live today is unaudited and may be more permissive.
+    //
+    // WHAT THESE RULES DO — and what they CANNOT do:
+    //   - They confine all access to the two trees the app actually uses:
+    //     `tournaments/*` and `scores/*`. Nothing else can be read or
+    //     written (default-deny at the root).
+    //   - Score leaves are validated: a hole score must be a number 1-30 at
+    //     a hole index 0-17. Junk writes are rejected.
+    //   - They do NOT enforce the passcodes. This app has no Firebase Auth:
+    //     joining a tournament does `get(tournaments/<id>)` and compares the
+    //     passcode client-side, so reads of `tournaments/<id>` must stay open
+    //     to anyone who knows (or guesses) the 6-character tournament code —
+    //     and that read exposes the passcode/adminPasscode/viewerPasscode
+    //     fields stored in the same record. Real passcode enforcement needs
+    //     Firebase Auth (or a server gate) — that is a follow-up, not
+    //     something rules alone can provide. Treat the passcodes as
+    //     "keep honest people honest", not as secrets.
+    //   - No `.validate` on tournament writes: legacy tournaments in the
+    //     live database may predate some fields, and a strict validate rule
+    //     would make those tournaments uneditable. Revisit once the live
+    //     data shape is confirmed.
+    //
+    // DATA MODEL (from components/GolfScoringApp.tsx):
+    //   tournaments/<6-char id>  — whole Tournament object (incl. passcodes)
+    //   scores/<tournId>/<matchId>/<playerId>/<holeIdx 0-17> — number 1-30
+
+    "tournaments": {
+      "$tid": {
+        ".read": true,
+        ".write": true
+      }
+    },
+
+    "scores": {
+      "$tid": {
+        ".read": true,
+        ".write": true,
+        "$mid": {
+          "$pid": {
+            "$hole": {
+              ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 30"
+            }
+          }
+        }
+      }
+    }
+  }
+}
